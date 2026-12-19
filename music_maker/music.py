@@ -6,6 +6,7 @@ LETTERS = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
 # (key, on-screen label, semitones above the root)
 SCALES = [
+    ("tizita", "TİZİTA", (0, 2, 3, 7, 8)),          # the reel's notes: C D Eb G Ab (Ethiopian tizita minor)
     ("pentatonik", "PENTATONİK", (0, 2, 4, 7, 9)),
     ("majör", "MAJÖR", (0, 2, 4, 5, 7, 9, 11)),
     ("minör", "MİNÖR", (0, 2, 3, 5, 7, 8, 10)),

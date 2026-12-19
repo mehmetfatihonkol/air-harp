@@ -97,6 +97,15 @@ def _noise_click(n_total, ms, cutoff, seed=1, sr=SR):
 
 # --- instruments -------------------------------------------------------------------------------
 
+def air_harp(f):
+    """The sound from the reel, rebuilt from its audio (first note, D4 at 5.26 s):
+    a plucked string with an instant attack, plucked about a fifth of the way along (so the 2nd and
+    3rd harmonics are louder than the 1st and the 5th is missing), rings with ~13 dB/s decay
+    (T60 ~4.7 s) and a soft top end (8th harmonic ~-17 dB)."""
+    x = karplus(f, 4.5, t60=4.7, brightness=0.85, pick=0.19, seed=3)
+    return _spectral(x, lambda fr: 1 / (1 + (fr / (3.2 * f)) ** 2))
+
+
 def harp(f):
     dur = float(np.clip(5.0 * (220 / f) ** 0.35, 2.0, 5.5))
     x = karplus(f, dur, t60=dur * 0.8, brightness=0.85, pick=0.28, seed=3)
@@ -236,9 +245,11 @@ class Instrument:
     render: object
     gain: float = 1.0
     shift: int = 0        # semitones the sound is moved from the string's note (for labels)
+    mono: bool = False    # one note at a time: a new note cuts the one still ringing (like the reel)
 
 
 INSTRUMENTS = [
+    Instrument("hava", "HAVA ARPI", (250, 245, 235), air_harp, 0.9, mono=True),
     Instrument("arp", "ARP", (90, 210, 255), harp, 0.9),
     Instrument("gitar", "GİTAR", (60, 150, 255), guitar, 0.9),
     Instrument("piyano", "PİYANO", (255, 235, 225), piano, 0.85),

@@ -10,13 +10,14 @@ from .audio import BEAT_CHANNEL, AudioEngine
 from .beat import STYLES, bar_seconds, render_loop
 from .camera import FrameGrabber, RateMeter, Worker, open_camera, open_settings_dialog
 from .hands import HandSet, HandTracker
-from .hud import HUD_MODES, Palette, Toast, draw_status
+from .hud import HUD_MODES, Toast, draw_status
 from .layers import LayerRecorder
 from .music import LETTERS, SCALES, Tuning, note_name, root_name
 from .recorder import Recorder
 from .render import Renderer
 from .strings import StringField
 from .synth import BY_KEY, INSTRUMENTS, Synth
+from .wheel import InstrumentWheel
 
 WINDOW = "Music Maker With Hand"
 NUMBER_KEYS = {ord(str(d)): (d - 1) % 10 for d in range(10)}       # 1..9 -> 0..8, 0 -> 9
@@ -25,17 +26,26 @@ NUMBER_KEYS = {ord(str(d)): (d - 1) % 10 for d in range(10)}       # 1..9 -> 0..
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description="Havaya ışıktan teller ger, parmaklarınla çal.")
     p.add_argument("--camera", type=int, default=0, help="camera index (try 1 for a second camera)")
-    p.add_argument("--instrument", choices=[i.key for i in INSTRUMENTS], default="arp",
-                   help="instrument for new strings")
-    p.add_argument("--scale", choices=[s[0] for s in SCALES], default="pentatonik",
-                   help="notes the strings snap to")
+    p.add_argument("--instrument", choices=[i.key for i in INSTRUMENTS], default="hava",
+                   help="instrument for new strings (hava = the sound from the reel)")
+    p.add_argument("--scale", choices=[s[0] for s in SCALES], default="tizita",
+                   help="notes the strings snap to (tizita = the reel's notes)")
     p.add_argument("--root", choices=LETTERS, default="C", help="key / lowest note (C = Do)")
     p.add_argument("--octaves", type=int, default=3, help="pitch range from the longest to the shortest string")
     p.add_argument("--notes", choices=("solfej", "harf"), default="solfej", help="Do Re Mi or C D E labels")
     p.add_argument("--pinch", type=float, default=0.30,
                    help="how close thumb and index must be to count as a pinch, in palm sizes (higher = easier)")
+    p.add_argument("--pluck-speed", type=float, default=0.4,
+                   help="how fast a flick must be to play a string, in frame widths/s (higher = fewer accidents)")
+    p.add_argument("--no-drag-sound", action="store_true",
+                   help="dragging a held string fast doesn't make it ring (G toggles)")
+    p.add_argument("--debug-plucks", action="store_true",
+                   help="print in the terminal why a string you touched didn't play")
+    p.add_argument("--dim", type=float, default=0.85, help="darken the camera picture a little so the light pops")
+    p.add_argument("--labels", action="store_true", help="show note names on the strings (N toggles)")
     p.add_argument("--max-strings", type=int, default=18, help="oldest string goes when there are more")
-    p.add_argument("--hud", choices=HUD_MODES, default="tam", help="tam = full panel, sade = palette, temiz = none")
+    p.add_argument("--hud", choices=HUD_MODES, default="sade",
+                   help="tam = full panel, sade = only the instrument pill (like the reel), temiz = nothing")
     p.add_argument("--exposure", type=float, default=None,
                    help="manual camera exposure, e.g. -5 (fixes low FPS in dim light)")
     p.add_argument("--probe-camera", action="store_true", help="re-test camera modes for the fastest one")
@@ -45,8 +55,16 @@ def parse_args(argv=None):
     return p.parse_args(argv)
 
 
+# P cycles through these. (name, scale, notes): strings numbered from the bottom (1 = lowest).
+PRESETS = [
+    ("REEL ARPI", "tizita", [48, 51, 55, 56, 60, 62, 63, 67]),        # Do3 Mib3 Sol3 Lab3 Do4 Re4 Mib4 Sol4
+    ("AMAZING GRACE", "pentatonik", [55, 57, 60, 62, 64, 67]),       # Sol3 La3 Do4 Re4 Mi4 Sol4
+    ("8 TELLİ ARP", None, None),                                     # the scale you're in, 3 octaves
+]
+
+
 class Mouse:
-    """Left drag = stretch a string, right drag = pluck. For trying things without hands."""
+    """Left drag = stretch a string (or move a string end you clicked on), right drag = pluck."""
 
     def __init__(self):
         self.events = []
@@ -66,19 +84,24 @@ class App:
         self.w, self.h = frame_size
         self.tuning = Tuning(root=48 + LETTERS.index(args.root), octaves=args.octaves,
                              scale_index=[s[0] for s in SCALES].index(args.scale))
-        self.field = StringField(self.tuning, frame_size, max_strings=args.max_strings)
+        self.field = StringField(self.tuning, frame_size, max_strings=args.max_strings, pluck_speed=args.pluck_speed,
+                                 debug=args.debug_plucks, drag_sound=not args.no_drag_sound)
         self.field.instrument = args.instrument
         self.synth = Synth()
         self.engine = AudioEngine(enabled=not args.mute)
         self.layers = LayerRecorder(self.engine)
         self.recorder = Recorder(self.engine)
-        self.renderer = Renderer(frame_size, "solfej" if args.notes == "solfej" else "harf")
-        self.palette = Palette(frame_size)
+        self.renderer = Renderer(frame_size, "solfej" if args.notes == "solfej" else "harf", dim=args.dim)
+        self.renderer.labels = args.labels
+        self.wheel = InstrumentWheel(frame_size)
+        self._pinching = set()
+        self._last_hover_sound = 0.0
         self.toast = Toast()
         self.hud_mode = HUD_MODES.index(args.hud)
         self.show_skeleton = True
         self.debug = False
         self.beat_index = -1                      # -1 = no beat
+        self.preset_index = -1
         self.beats = {}
         self.mouse_drag = None                    # (button, start, last point, last time)
         self.synth.warm(self.field.instrument, self.tuning.notes)
@@ -87,17 +110,53 @@ class App:
     def play(self, instrument, midi, volume, x, now):
         mono = self.synth.note(instrument, midi)
         pan = float(np.clip((x / self.w) * 2 - 1, -1, 1)) * 0.8
-        left, right = self.engine.play(mono, volume, pan, now)
+        group = instrument if BY_KEY[instrument].mono else None
+        left, right = self.engine.play(mono, volume, pan, now, group)
         self.layers.capture(now, mono, left, right)
-
-    def on_created(self, string, now):
-        self.play(string.instrument, string.midi, 0.55, string.mid[0], now)
-        self.renderer.trail(string, now)
 
     def on_plucks(self, plucks, now):
         for p in plucks:
             self.play(p.string.instrument, p.string.midi, 0.85 * p.strength, p.point[0], now)
             self.renderer.burst(p.string, p.point, p.strength, now)
+
+    def on_changes(self, changes, now):
+        """Everything one StringField update did: new string, plucks, grabbed strings re-tuned / let go."""
+        # like the reel, only a fingertip touching a string makes sound: making, resizing or
+        # letting go of a string is silent
+        self.on_plucks(changes.plucks, now)
+        for s in changes.removed:
+            self.renderer.burst(s, s.mid, 0.6, now)
+
+    # -- instrument wheel -----------------------------------------------------------------------
+    @property
+    def current(self):
+        return [i.key for i in INSTRUMENTS].index(self.field.instrument)
+
+    def hover_sound(self, index, now):
+        if now - self._last_hover_sound > 0.09:
+            self._last_hover_sound = now
+            self.play(INSTRUMENTS[index].key, self.tuning.root + 12, 0.35, self.w / 2, now)
+
+    def wheel_action(self, action, index, hands, now):
+        if action == "hover":
+            self.hover_sound(index, now)
+        elif action == "pick":
+            self.set_instrument(index, now)
+        if action in ("pick", "close"):
+            self.field.suspend(hands)                    # the pinch that picked doesn't start a string
+
+    def on_hands(self, hands, now, t):
+        """One new hand result: the wheel gets it while open, otherwise the strings do."""
+        new_pinch = any(h.pinch and h.id not in self._pinching for h in hands)
+        self._pinching = {h.id for h in hands if h.pinch}
+        if self.wheel.open or self.hud_mode < 2:
+            action, index = self.wheel.update(hands, self.current, now, new_pinch)
+            if action is not None:
+                self.wheel_action(action, index, hands, now)
+            if action == "open":
+                self.field.stretch = None
+        if not self.wheel.open:
+            self.on_changes(self.field.update(hands, t), now)
 
     # -- settings -------------------------------------------------------------------------------
     def set_instrument(self, index, now):
@@ -132,6 +191,21 @@ class App:
         _, label, bpm, _, _ = STYLES[self.beat_index]
         self.toast.show(f"RİTİM: {label} {bpm} BPM", (90, 200, 255), now)
 
+    def next_preset(self, now):
+        """Replace the strings with the next ready-made layout (and its scale)."""
+        self.preset_index = (self.preset_index + 1) % len(PRESETS)
+        name, scale, notes = PRESETS[self.preset_index]
+        self.field.clear()
+        if notes is None:
+            self.field.add_preset(now)
+        else:
+            self.tuning.root = 48
+            self.tuning.scale_index = [s[0] for s in SCALES].index(scale)
+            self.field.add_layout(notes, now)
+        self.synth.warm(self.field.instrument, self.tuning.notes)
+        self.toast.show(name, (255, 255, 255), now)
+        print(f"Layout: {name}")
+
     def bar_length(self):
         return bar_seconds(STYLES[self.beat_index][2]) if self.beat_index >= 0 else None
 
@@ -145,40 +219,59 @@ class App:
     def handle_mouse(self, mouse, now):
         for event in mouse.events:
             kind, point = event[0], np.array(event[1], float)
+            if kind == cv2.EVENT_LBUTTONDOWN and (self.wheel.open or (self.hud_mode < 2 and self.wheel.on_pill(point))):
+                action, index = self.wheel.mouse_click(point, self.current, now)
+                if action is not None:
+                    self.wheel_action(action, index, [], now)
+                continue
+            if self.wheel.open:
+                continue
             if kind == cv2.EVENT_LBUTTONDOWN:
-                hit = self.palette.hit(point) if self.hud_mode < 2 else None
-                if hit is not None:
-                    self.set_instrument(hit, now)
-                    continue
-                self.mouse_drag = ("L", point, point, now)
+                button = "G" if self.field.mouse_grab(point) else "L"
+                self.mouse_drag = (button, point, point, now)
             elif kind == cv2.EVENT_RBUTTONDOWN:
                 self.mouse_drag = ("R", point, point, now)
             elif kind == cv2.EVENT_MOUSEMOVE and self.mouse_drag is not None:
                 button, start, last, last_t = self.mouse_drag
                 if button == "L":
                     self.field.mouse_stretch(start, point, now)
+                elif button == "G":
+                    self.on_changes(self.field.mouse_drag(point, now), now)
                 else:
                     self.on_plucks(self.field.mouse_pluck(last, point, now - last_t, now), now)
                 self.mouse_drag = (button, start, point, now)
             elif kind in (cv2.EVENT_LBUTTONUP, cv2.EVENT_RBUTTONUP) and self.mouse_drag is not None:
                 button, start, _, _ = self.mouse_drag
                 if button == "L":
-                    created = self.field.mouse_stretch(start, point, now, release=True)
-                    if created is not None:
-                        self.on_created(created, now)
+                    self.field.mouse_stretch(start, point, now, release=True)
+                elif button == "G":
+                    self.on_changes(self.field.mouse_drag(point, now, release=True), now)
                 self.mouse_drag = None
         mouse.events.clear()
+        if self.wheel.open and mouse.pos is not None:
+            hover = self.wheel.mouse_move(mouse.pos, now)
+            if hover is not None:
+                self.hover_sound(hover, now)
 
     # -- keys -----------------------------------------------------------------------------------
     def handle_key(self, key, frame, now, camera):
         """-> False to quit."""
+        if key == 27 and self.wheel.open:
+            self.wheel.close()
+            return True
         if key in (ord("q"), ord("Q"), 27):
             return False
         if key in NUMBER_KEYS and NUMBER_KEYS[key] < len(INSTRUMENTS):
             self.set_instrument(NUMBER_KEYS[key], now)
-        elif key == 9:                                                       # Tab
-            current = [i.key for i in INSTRUMENTS].index(self.field.instrument)
-            self.set_instrument(current + 1, now)
+        elif key == 9:                                                       # Tab: GTA wheel
+            if self.wheel.open:
+                pick = self.wheel.choice(now)
+                self.wheel.close()
+                if pick is not None:
+                    self.set_instrument(pick, now)
+            else:
+                self.wheel.show(self.current, now)
+                self.field.stretch = None
         elif key in (ord("s"), ord("S")):
             self.change_scale(now)
         elif key in (ord("t"), ord("T")):
@@ -199,9 +292,13 @@ class App:
             self.toast.show(f"TÜM TELLER: {BY_KEY[self.field.instrument].label}",
                             BY_KEY[self.field.instrument].color, now)
         elif key in (ord("p"), ord("P")):
-            self.field.add_preset(now)
+            self.next_preset(now)
         elif key in (ord("n"), ord("N")):
             self.renderer.labels = not self.renderer.labels
+        elif key in (ord("g"), ord("G")):
+            self.field.drag_sound = not self.field.drag_sound
+            self.toast.show("SÜRÜKLEYİNCE ÇAL: " + ("AÇIK" if self.field.drag_sound else "KAPALI"),
+                            (255, 255, 255), now)
         elif key in (ord("e"), ord("E")):
             self.show_skeleton = not self.show_skeleton
         elif key in (ord("h"), ord("H")):
@@ -221,6 +318,14 @@ class App:
         return True
 
     def status(self, hands):
+        if self.field.grabs:
+            g = next(iter(self.field.grabs.values()))
+            if self.field.too_short(g.string):
+                return "BIRAKIRSAN TEL SİLİNİR"
+            if g.end == "move":
+                return "TELİ TAŞIYORSUN"
+            midi = g.string.midi + BY_KEY[g.string.instrument].shift
+            return f"AKORT: {note_name(midi, self.args.notes)}   (uzat = kalın, kısalt = ince)"
         if self.field.stretch is not None and self.field.stretch.a is not None:
             midi = self.field.preview_midi() + BY_KEY[self.field.instrument].shift
             return f"GERİYORSUN: {note_name(midi, self.args.notes)}   (bırakınca tel havada kalır)"
@@ -228,7 +333,7 @@ class App:
             return "ELLERİNİ KAMERAYA GÖSTER"
         if not self.field.strings:
             return "BAŞ + İŞARET PARMAĞINI BİRLEŞTİR, ÇEK, BIRAK"
-        return "PARMAĞINLA TELLERİN ÜZERİNDEN GEÇ"
+        return "İŞARET PARMAĞINI TELİN ÜZERİNDEN HIZLICA GEÇİR"
 
 
 def run(argv=None):
@@ -243,7 +348,7 @@ def run(argv=None):
             raise RuntimeError("The camera gives no picture.")
         h, w = first.shape[:2]
         app = App(args, (w, h))
-        handset = HandSet(pinch_on=args.pinch, pinch_off=args.pinch + 0.15)
+        handset = HandSet(pinch_on=args.pinch, pinch_off=args.pinch + 0.2)
         mouse = Mouse()
         display = RateMeter()
         hands = []
@@ -251,8 +356,8 @@ def run(argv=None):
         cv2.resizeWindow(WINDOW, 1280, 720)
         cv2.setMouseCallback(WINDOW, mouse.callback)
         last = time.perf_counter()
-        print("Ready! Pinch thumb + index (one or both hands), pull, release = a string. "
-              "Sweep a fingertip across it to play. Q quits.")
+        print("Ready! Pinch thumb + index on both hands, pull apart, open = a string. Flick your index "
+              "fingertip across it to play. Tab (or the pill at the top) = instrument wheel. Q quits.")
 
         while True:
             ok, raw, shot = camera.read()
@@ -270,23 +375,18 @@ def run(argv=None):
                     for d in detections:
                         d[:, 0] = (w - 1) - d[:, 0]
                 hands = handset.update(detections, found_time)
-                created, plucks = app.field.update(hands, found_time)
-                if created is not None:
-                    app.on_created(created, now)
-                app.on_plucks(plucks, now)
-                if app.hud_mode < 2:
-                    picked = app.palette.update(hands, now)
-                    if picked is not None:
-                        app.set_instrument(picked, now)
+                app.on_hands(hands, now, found_time)
             app.handle_mouse(mouse, now)
             app.layers.update(now)
 
             app.renderer.draw(frame, app.field, hands, now, dt, show_hands=app.show_skeleton)
             display.tick(now)
-            if app.hud_mode < 2:
-                selected = [i.key for i in INSTRUMENTS].index(app.field.instrument)
-                app.palette.draw(frame, selected)
-            if app.hud_mode == 0:
+            if app.wheel.open:
+                app.wheel.draw(frame, app.current, now)
+                app.renderer.draw_hands(frame, hands)
+            elif app.hud_mode < 2:
+                app.wheel.draw_pill(frame, app.current)
+            if app.hud_mode == 0 and not app.wheel.open:
                 info = {
                     "root": root_name(app.tuning.root, args.notes), "scale": app.tuning.scale[1],
                     "beat": app.beat_label(), "layers": app.engine.layer_count(),

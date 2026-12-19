@@ -3,15 +3,13 @@ import cv2
 import numpy as np
 
 from . import text
-from .hands import INDEX_TIP
-from .synth import INSTRUMENTS
 
 WHITE = (250, 250, 250)
 DIM = (175, 175, 175)
 PANEL = (22, 18, 16)
 GREEN = (90, 230, 140)
 RED = (40, 40, 255)
-HUD_MODES = ("tam", "sade", "temiz")       # full / palette only / nothing (for filming)
+HUD_MODES = ("tam", "sade", "temiz")       # full panel / instrument pill only / nothing (for filming)
 
 
 def chip(frame, label, x, y, accent, px=20, align="left"):
@@ -27,61 +25,6 @@ def chip(frame, label, x, y, accent, px=20, align="left"):
     cv2.circle(frame, (x + 14, y + h // 2), 5, accent, -1, cv2.LINE_AA)
     text.put(frame, label, x + 26, y + 8, px, WHITE)
     return w, h
-
-
-class Palette:
-    """Row of instrument buttons along the top. Hold a fingertip on one for `dwell` s to pick it."""
-
-    def __init__(self, frame_size, dwell=0.45):
-        self.w, self.h = frame_size
-        self.dwell = dwell
-        self.hover = None                   # (index, since)
-        self.progress = 0.0
-        scale = max(1.0, self.h / 720)
-        self.px = int(15 * scale)
-        margin, gap = int(14 * scale), int(6 * scale)
-        cell = (self.w - 2 * margin - gap * (len(INSTRUMENTS) - 1)) / len(INSTRUMENTS)
-        top, height = int(10 * scale), int(36 * scale)
-        self.rects = [(int(margin + i * (cell + gap)), top, int(cell), height) for i in range(len(INSTRUMENTS))]
-
-    def hit(self, point):
-        x, y = point
-        for i, (rx, ry, rw, rh) in enumerate(self.rects):
-            if rx <= x <= rx + rw and ry - 6 <= y <= ry + rh + 10:
-                return i
-        return None
-
-    def update(self, hands, now, mouse=None):
-        """-> index of a newly picked instrument, or None."""
-        points = [h.points[INDEX_TIP] for h in hands if not h.pinch]
-        if mouse is not None:
-            points.append(mouse)
-        over = next((i for i in (self.hit(p) for p in points) if i is not None), None)
-        if over is None:
-            self.hover, self.progress = None, 0.0
-            return None
-        if self.hover is None or self.hover[0] != over:
-            self.hover = (over, now)
-        self.progress = min(1.0, (now - self.hover[1]) / self.dwell)
-        if self.progress >= 1.0:
-            self.hover = (over, now + 3600)          # picked: don't repeat until the finger leaves
-            self.progress = 0.0
-            return over
-        return None
-
-    def draw(self, frame, selected):
-        for i, ((x, y, w, h), inst) in enumerate(zip(self.rects, INSTRUMENTS)):
-            roi = frame[y:y + h, x:x + w]
-            on = i == selected
-            fill = np.array(inst.color if on else PANEL, float)
-            roi[:] = (roi * (0.15 if on else 0.3) + fill * (0.85 if on else 0.7)).astype(np.uint8)
-            cv2.rectangle(frame, (x, y), (x + w, y + h), inst.color, 2 if on else 1, cv2.LINE_AA)
-            if self.hover is not None and self.hover[0] == i and self.progress > 0:
-                cv2.rectangle(frame, (x, y + h - 5), (x + int(w * self.progress), y + h), WHITE, -1)
-            label = inst.label
-            tw, th = text.size(label, self.px)
-            color = (20, 20, 20) if on else WHITE
-            text.put(frame, label, x + (w - tw) / 2, y + (h - th) / 2, self.px, color)
 
 
 def draw_status(frame, info, fps, recording, debug):
@@ -106,9 +49,9 @@ def draw_status(frame, info, fps, recording, debug):
     chip(frame, info["status"], 14, h - int(92 * s), GREEN, int(18 * s))
     if not info["sound"]:
         chip(frame, "SESSİZ (M)", 14, h - int(132 * s), RED, int(16 * s))
-    chip(frame, "Q çıkış  R kayıt  M ses  1-0 enstrüman  S ölçek  T ton  B ritim  L katman  X katman sil",
+    chip(frame, "Q çıkış  R kayıt  M ses  Tab enstrüman çarkı  1-0 enstrüman  S ölçek  T ton  B ritim  L katman",
          w - 14, h - int(84 * s), DIM, int(14 * s), align="right")
-    chip(frame, "Z geri al  C temizle  A hepsi bu enstrüman  P hazır arp  N nota  H panel  D detay",
+    chip(frame, "X katman sil  Z geri al  C temizle  A hepsi bu enstrüman  P hazır arp  N nota  H panel",
          w - 14, h - int(48 * s), DIM, int(14 * s), align="right")
 
 

@@ -1,7 +1,6 @@
 """Hand tracking (MediaPipe, 21 points per hand), stable hand ids and the pinch gesture."""
 from dataclasses import dataclass, field
 import itertools
-import math
 
 import cv2
 import numpy as np
@@ -14,7 +13,7 @@ HAND_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
 WRIST, THUMB_TIP, INDEX_MCP, INDEX_TIP, MIDDLE_MCP, MIDDLE_TIP, PINKY_MCP = 0, 4, 5, 8, 9, 12, 17
 HAND_LINKS = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8), (5, 9), (9, 10), (10, 11),
               (11, 12), (9, 13), (13, 14), (14, 15), (15, 16), (13, 17), (17, 18), (18, 19), (19, 20), (0, 17)]
-PLUCK_TIPS = (INDEX_TIP, MIDDLE_TIP)          # fingertips that can pluck a string
+PLUCK_TIPS = (INDEX_TIP,)                     # only the index fingertip plucks (fewer accidents)
 
 
 class HandTracker:
@@ -72,6 +71,8 @@ class Hand:
     prev: dict = field(default_factory=dict)
     prev_time: float = None
     seen_frames: int = 1
+    pinch_since: float = None              # when the current pinch started
+    pinch_origin: np.ndarray = None        # where it started
 
     @property
     def palm(self):
@@ -138,8 +139,10 @@ class HandSet:
             hand.ratio = gap / hand.palm
             if hand.pinch and hand.ratio > self.pinch_off:
                 hand.pinch = False
+                hand.pinch_since = hand.pinch_origin = None
             elif not hand.pinch and hand.ratio < self.pinch_on and hand.seen_frames >= 2:
                 hand.pinch = True
+                hand.pinch_since, hand.pinch_origin = now, hand.pinch_point.copy()
             visible.append(hand)
         for h_id in [i for i, h in self.tracks.items() if now - h.time > self.lost_after]:
             del self.tracks[h_id]
@@ -153,6 +156,3 @@ def tip_speed(hand, index, frame_width):
     dist = float(np.linalg.norm(hand.points[index] - hand.prev[index]))
     return dist / (hand.time - hand.prev_time) / max(frame_width, 1)
 
-
-def angle_deg(v):
-    return math.degrees(math.atan2(v[1], v[0]))

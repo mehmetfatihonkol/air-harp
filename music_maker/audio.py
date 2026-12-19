@@ -13,6 +13,7 @@ import numpy as np
 from .synth import SR
 
 BEAT_CHANNEL = 0
+CHOKE_MS = 40                              # fade when a new note cuts the previous one
 LAYER_CHANNELS = (1, 2, 3, 4, 5, 6)
 
 
@@ -37,6 +38,7 @@ class AudioEngine:
         self._sounds = {}                  # id(array) -> (array, pygame Sound)
         self.loops = {}                    # channel -> (stereo array, start time)
         self.log = None                    # list of events while recording, else None
+        self._mono = {}                    # group -> channel of the note still ringing in it
         try:
             os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
             import pygame
@@ -65,19 +67,26 @@ class AudioEngine:
         return sound
 
     # -- notes --------------------------------------------------------------------------------
-    def play(self, mono, volume, pan, now):
-        """Play a mono note. volume 0..1, pan -1..1. -> (left, right) gains used."""
+    def play(self, mono, volume, pan, now, group=None):
+        """Play a mono note. volume 0..1, pan -1..1. group: notes in the same group cut each other
+        (one at a time, quick fade). -> (left, right) gains used."""
         left, right = pan_gains(pan)
         left, right = min(1.0, left * volume), min(1.0, right * volume)
         if self.log is not None:
-            self.log.append(("note", now, mono, left, right))
+            self.log.append(("note", now, mono, left, right, group))
         if not self.enabled or self.mixer is None:
             return left, right
         try:
+            if group is not None and group in self._mono:
+                old = self._mono[group]
+                if old.get_busy():
+                    old.fadeout(CHOKE_MS)
             channel = self.mixer.find_channel(True)          # steals the oldest if all are busy
             if channel is not None:
                 channel.play(self._sound(mono))
                 channel.set_volume(left, right)
+                if group is not None:
+                    self._mono[group] = channel
         except Exception as error:
             print(f"Sound error: {error}", file=sys.stderr)
         return left, right
@@ -145,16 +154,31 @@ def mix_log(log, t0, t1):
     n = max(1, int(round((t1 - t0) * SR)))
     out = np.zeros((n, 2), np.float32)
     open_loops = {}
-    for event in sorted(log, key=lambda e: e[1]):
+    events = sorted(log, key=lambda e: e[1])
+    next_in_group = {}                     # note index -> start time of the next note in its group
+    last = {}
+    for i, event in enumerate(events):
+        if event[0] == "note" and len(event) > 5 and event[5] is not None:
+            if event[5] in last:
+                next_in_group[last[event[5]]] = event[1]
+            last[event[5]] = i
+    fade = int(CHOKE_MS / 1000 * SR)
+    for i, event in enumerate(events):
         kind, t = event[0], event[1]
         if kind == "note":
-            _, _, mono, left, right = event
+            mono, left, right = event[2], event[3], event[4]
             start = int(round((t - t0) * SR))
             if start >= n:
                 continue
-            a, b = max(start, 0), min(start + len(mono), n)
+            length = len(mono)
+            if i in next_in_group:                           # cut by the next note of its group
+                length = min(length, int(round((next_in_group[i] - t) * SR)) + fade)
+            seg = np.array(mono[:length], np.float32)
+            if i in next_in_group and length < len(mono) and length > fade:
+                seg[-fade:] *= np.linspace(1, 0, fade)
+            a, b = max(start, 0), min(start + len(seg), n)
             if b > a:
-                seg = mono[a - start:b - start]
+                seg = seg[a - start:b - start]
                 out[a:b, 0] += seg * left
                 out[a:b, 1] += seg * right
         elif kind == "loop":
